@@ -1,0 +1,264 @@
+# ============================================================
+# Infrastructure CI/CD Pipeline
+#
+# Terraform owns Azure infrastructure.
+#
+# Flow:
+#   Validate -> Plan -> Publish Plan -> Apply
+#
+# Apply happens only for changes merged/pushed to main.
+# ============================================================
+
+trigger:
+  branches:
+    include:
+      - main                               # Prevents automatic apply runs from triggering on experimental feature branches.
+  paths:
+    include:
+      - infra/**              
+
+pr:
+  branches:                                # Why split trigger and pr?: Allows developers to see terraform plan outputs directly inside their Pull Request checks to verify changes before merging into main
+    include:
+      - main
+  paths:
+    include:
+      - infra/**
+
+pool:
+  vmImage: 'ubuntu-latest'
+
+variables:
+  terraformVersion: '1.9.8'
+  tfWorkingDir: 'infra'
+  azureServiceConnection: 'platform-terraform-wif'     # Points to an Azure DevOps service connection configured with Workload Identity Federation (WIF).
+
+stages:
+
+# ============================================================
+# 1. VALIDATE
+#
+# Checks modules, variable references, and syntax logic offline for internal consistency.
+# ============================================================
+
+
+- stage: Validate
+      # Stage Separation: Keeping Validate as an isolated stage provides fast feedback (usually < 30 seconds) without calling Azure APIs or downloading state files.
+  displayName: 'Terraform Validate'
+
+  jobs:
+    - job: TerraformValidate
+      displayName: 'Validate Terraform'
+
+      steps:
+        - checkout: self
+
+        - task: TerraformInstaller@1
+          displayName: 'Install Terraform'
+          inputs:
+            terraformVersion: $(terraformVersion)
+
+        - script: |
+            set -e
+            cd "$(tfWorkingDir)"
+            terraform fmt -check -recursive
+          displayName: 'Terraform Format Check'              #This checks whether your .tf files follow Terraform's standard formatting.
+
+        - script: |
+            set -e
+            cd "$(tfWorkingDir)"
+            terraform init -backend=false                    
+            terraform validate
+          displayName: 'Terraform Init and Validate'         #Initializes Terraform without connecting to the remote Azure Storage backend state. This keeps validation fast, stateless, and safe from requiring Azure credentials.
+
+
+# ============================================================
+# 2. PLAN
+#
+# Dry Run & Artifact Creation
+# ============================================================
+
+- stage: Plan                                                # Compare desired vs current state(tfstate)
+  displayName: 'Terraform Plan'
+
+  dependsOn:
+    - Validate
+
+  condition: succeeded()                                     #executes only if syntax and formatting checks pass completely.
+
+  jobs:
+    - job: TerraformPlan
+      displayName: 'Create Terraform Plan'
+
+      steps:
+        - checkout: self
+
+        # ----------------------------------------------------
+        # Cache Terraform providers
+        # ----------------------------------------------------
+        - task: Cache@2  
+          displayName: 'Cache Terraform Providers'
+          inputs:
+            key: 'tf-providers | "$(Agent.OS)" | $(tfWorkingDir)/.terraform.lock.hcl'
+            path: '$(Pipeline.Workspace)/.terraform.d/plugin-cache'
+
+        - task: TerraformInstaller@1
+          displayName: 'Install Terraform'
+          inputs:
+            terraformVersion: $(terraformVersion)
+
+        # ----------------------------------------------------
+        # Authenticate to Azure using WIF service connection
+        # ----------------------------------------------------
+        - task: AzureCLI@2
+          displayName: 'Terraform Init and Plan'
+          inputs:
+            azureSubscription: $(azureServiceConnection)
+            scriptType: 'bash'
+            scriptLocation: 'inlineScript'
+            addSpnToEnvironment: true                         # Injects OIDC variables ($servicePrincipalId, $tenantId, $idToken) into shell
+
+            inlineScript: |
+              set -e
+
+              ## Tell Terraform to reuse pre-cached provider binaries from Cache@2
+              export TF_PLUGIN_CACHE_DIR="$(Pipeline.Workspace)/.terraform.d/plugin-cache"
+              mkdir -p "$TF_PLUGIN_CACHE_DIR"
+
+              # Export Azure authentication via OIDC
+              export ARM_CLIENT_ID="$servicePrincipalId"
+              export ARM_TENANT_ID="$tenantId"
+              export ARM_USE_OIDC=true
+              export ARM_OIDC_TOKEN="$idToken"
+
+              export ARM_SUBSCRIPTION_ID=$(az account show --query id -o tsv)
+
+              cd "$(tfWorkingDir)"
+
+              # Initialize modules and connect to remote Azure backend state
+              terraform init
+
+              # Create the exact plan that will later be applied
+              terraform plan -out=tfplan
+
+              # Create human-readable plan
+              terraform show \
+                -no-color \
+                tfplan \
+                > "$(Build.ArtifactStagingDirectory)/plan.txt"
+
+
+                # ----------------------------------------------------------------------
+
+        
+        # ----------------------------------------------------------------------
+        #        Lock and Publish Artifacts
+        # - Purpose: Ties the compiled 'tfplan' binary uniquely to THIS specific run ID.
+        # - Azure DevOps Storage: Uploads artifacts to Azure DevOps Pipeline Storage, 
+        #   subject to project retention rules.
+        # ----------------------------------------------------------------------
+
+        - publish: '$(Build.ArtifactStagingDirectory)/plan.txt'
+          artifact: terraform-plan-text
+          displayName: 'Publish Readable Terraform Plan'
+
+        # ----------------------------------------------------
+        # Publish exact binary plan
+        # ----------------------------------------------------
+        - publish: '$(tfWorkingDir)/tfplan'
+          artifact: terraform-plan
+          displayName: 'Publish Terraform Plan'
+
+
+# ============================================================
+# 3. APPLY
+#
+# Only runs after the change reaches main.
+#
+# The production environment can have an approval/check
+# configured in Azure DevOps.
+# ============================================================
+
+- stage: Apply
+  displayName: 'Terraform Apply'
+
+  dependsOn:
+    - Plan
+
+  condition: and(
+    succeeded(),
+    eq(variables['Build.SourceBranch'], 'refs/heads/main'),
+    eq(variables['Build.Reason'], 'IndividualCI')
+   )
+
+  jobs:
+    - deployment: TerraformApply
+      displayName: 'Apply Infrastructure'
+
+      environment: production
+
+      strategy:
+        runOnce:
+          deploy:
+
+            steps:
+              - checkout: self
+              - download: current                                   ## Download EXACT plan created by Plan stage
+                artifact: terraform-plan
+                displayName: 'Download Terraform Plan'
+
+              # ----------------------------------------------------------------------
+              # Cache Terraform Provider Plugins (Cache@2)
+              # - Scope: Shared across runs and branches to avoid downloading ~300MB+ 
+              #   provider binaries on every execution.
+              # - Trigger: Keyed on .terraform.lock.hcl. Cache hits restore binaries 
+              #   instantly from Azure DevOps storage.
+              # - Multi-Stage: Populates local plugin storage on new build VMs before 
+              #   'terraform init' runs, eliminating network delay.
+              # ----------------------------------------------------------------------
+              - task: Cache@2
+                displayName: 'Cache Terraform Providers'
+                inputs:
+                  key: 'tf-providers | "$(Agent.OS)" | $(tfWorkingDir)/.terraform.lock.hcl'
+                  path: '$(Pipeline.Workspace)/.terraform.d/plugin-cache'
+
+              - task: TerraformInstaller@1
+                displayName: 'Install Terraform'
+                inputs:
+                  terraformVersion: $(terraformVersion)
+
+              # ------------------------------------------------
+              # Authenticate and apply
+              # ------------------------------------------------
+              - task: AzureCLI@2
+                displayName: 'Terraform Apply'
+                inputs:
+                  azureSubscription: $(azureServiceConnection)
+                  scriptType: 'bash'
+                  scriptLocation: 'inlineScript'
+                  addSpnToEnvironment: true
+
+                  inlineScript: |
+                    set -e
+
+                    export TF_PLUGIN_CACHE_DIR="$(Pipeline.Workspace)/.terraform.d/plugin-cache"
+                    mkdir -p "$TF_PLUGIN_CACHE_DIR"
+
+                    # Terraform Azure authentication via OIDC
+                    export ARM_CLIENT_ID="$servicePrincipalId"
+                    export ARM_TENANT_ID="$tenantId"
+                    export ARM_USE_OIDC=true
+                    export ARM_OIDC_TOKEN="$idToken"
+
+                    # Fetch subscription ID from active Azure CLI context
+                    export ARM_SUBSCRIPTION_ID=$(az account show --query id -o tsv)
+                    
+                    cd "$(tfWorkingDir)"
+
+                    # Connect to existing remote state
+                    terraform init
+
+                    # Apply the EXACT plan created earlier
+                    terraform apply \
+                      -auto-approve \
+                      "$(Pipeline.Workspace)/terraform-plan/tfplan"

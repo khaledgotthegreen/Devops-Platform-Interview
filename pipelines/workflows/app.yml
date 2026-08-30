@@ -1,0 +1,367 @@
+# ============================================================
+# Application CI/CD - AKS
+#
+# DevSecOps flow:
+#
+#   Test
+#     ↓
+#   SCA / Dependency Scan
+#     ↓
+#   Docker Build
+#     ↓
+#   Trivy Image Scan
+#     ↓
+#   Push Image to ACR
+#     ↓
+#   Deploy to AKS
+#
+# Security:
+#   - No static Azure credentials
+#   - Azure DevOps uses Workload Identity Federation
+#   - Dependencies are scanned
+#   - Container image is scanned
+#   - HIGH/CRITICAL findings fail the pipeline
+#   - Container runs as non-root
+#   - Kubernetes probes protect traffic
+# ============================================================
+
+trigger:
+  branches:
+    include:
+      - main
+  paths:
+    include:
+      - app/**
+      - tests/**
+      - k8s/**
+
+pr:
+  branches:
+    include:
+      - main
+  paths:
+    include:
+      - app/**
+      - tests/**
+      - k8s/**
+
+pool:
+  vmImage: ubuntu-latest
+
+variables:
+
+  azureServiceConnection: 'sc-platform-dev-app'
+
+  resourceGroupName: 'rg-platform-Exercise'
+
+  acrName: 'henkelexercise'
+
+  aksClusterName: 'aks-platform-dev'
+
+  imageName: 'platform-interview-app'
+
+  namespace: 'default'
+
+  pythonVersion: '3.12'
+
+
+stages:
+
+# ============================================================
+# 1. TEST + SECURITY
+# ============================================================
+
+- stage: TestAndScan
+
+  displayName: 'Test and Security Scan'
+
+  jobs:
+
+  - job: Test
+
+    steps:
+
+    - checkout: self
+
+
+    # --------------------------------------------------------
+    # Python
+    # --------------------------------------------------------
+
+    - task: UsePythonVersion@0
+
+      inputs:
+        versionSpec: '$(pythonVersion)'
+
+
+    # --------------------------------------------------------
+    # Install dependencies
+    # --------------------------------------------------------
+
+    - script: |
+
+        python -m pip install --upgrade pip
+
+        pip install -r requirements-dev.txt
+
+        pip install pytest httpx flake8
+
+      displayName: 'Install Dependencies'
+
+
+    # --------------------------------------------------------
+    # Unit tests
+    # --------------------------------------------------------
+
+    - script: |
+
+        pytest -v
+
+      displayName: 'Run Unit Tests'
+
+
+    # --------------------------------------------------------
+    # Code quality
+    # --------------------------------------------------------
+
+    - script: |
+
+        flake8 app tests
+
+      displayName: 'Run Flake8'
+
+
+    # --------------------------------------------------------
+    # Dependency / SCA scan
+    #
+    # Trivy scans the filesystem and Python dependencies.
+    #
+    # HIGH / CRITICAL findings fail the build.
+    # --------------------------------------------------------
+
+    - script: |
+
+        curl -sfL \
+          https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh \
+          | sh -s -- -b /usr/local/bin
+
+        trivy fs \
+          --exit-code 1 \
+          --severity HIGH,CRITICAL \
+          .
+
+      displayName: 'Dependency and SCA Scan'
+
+
+# ============================================================
+# 2. BUILD + IMAGE SCAN + PUSH
+# ============================================================
+
+- stage: BuildAndPush
+
+  displayName: 'Build and Push Container'
+
+  dependsOn: TestAndScan
+
+  condition: succeeded()
+
+  jobs:
+
+  - job: Build
+
+    steps:
+
+    - checkout: self
+
+
+    # --------------------------------------------------------
+    # Install Trivy
+    # --------------------------------------------------------
+
+    - script: |
+
+        curl -sfL \
+          https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh \
+          | sh -s -- -b /usr/local/bin
+
+      displayName: 'Install Trivy'
+
+
+    # --------------------------------------------------------
+    # Azure authentication
+    #
+    # Service connection uses Workload Identity Federation.
+    # No client secret is stored in the pipeline.
+    # --------------------------------------------------------
+
+    - task: AzureCLI@2
+
+      displayName: 'Build, Scan and Push Image'
+
+      inputs:
+
+        azureSubscription: '$(azureServiceConnection)'
+
+        scriptType: bash
+
+        scriptLocation: inlineScript
+
+        inlineScript: |
+
+          set -euo pipefail
+
+
+          # Get ACR hostname
+
+          ACR_SERVER=$(az acr show \
+            --name "$(acrName)" \
+            --resource-group "$(resourceGroupName)" \
+            --query loginServer \
+            --output tsv)
+
+
+          # Immutable image tag
+
+          IMAGE_TAG="$(Build.BuildId)"
+
+          IMAGE="$ACR_SERVER/$(imageName):$IMAGE_TAG"
+
+
+          echo "Building: $IMAGE"
+
+
+          # Login to ACR
+
+          az acr login \
+            --name "$(acrName)"
+
+
+          # Build
+
+          docker build \
+            -t "$IMAGE" \
+            ./app
+
+
+          # --------------------------------------------------
+          # Container vulnerability scan
+          #
+          # HIGH and CRITICAL findings fail the pipeline.
+          # --------------------------------------------------
+
+          trivy image \
+            --exit-code 1 \
+            --severity HIGH,CRITICAL \
+            "$IMAGE"
+
+
+          # --------------------------------------------------
+          # Push only after security scan passes
+          # --------------------------------------------------
+
+          docker push "$IMAGE"
+
+
+          echo "Image pushed: $IMAGE"
+
+
+# ============================================================
+# 3. DEPLOY TO AKS
+#
+# Only runs on main.
+# ============================================================
+
+- stage: Deploy
+
+  displayName: 'Deploy to AKS'
+
+  dependsOn: BuildAndPush
+
+  condition: and(
+    succeeded(),
+    eq(variables['Build.SourceBranch'], 'refs/heads/main'),
+    eq(variables['Build.Reason'], 'IndividualCI')
+  
+
+  jobs:
+
+  - deployment: Deploy
+
+    environment: production
+
+    strategy:
+
+      runOnce:
+
+        deploy:
+
+          steps:
+
+          - checkout: self
+
+
+          - task: AzureCLI@2
+
+            displayName: 'Deploy to AKS'
+
+            inputs:
+
+              azureSubscription: '$(azureServiceConnection)'
+
+              scriptType: bash
+
+              scriptLocation: inlineScript
+
+              inlineScript: |
+
+                set -euo pipefail
+
+
+                # Get ACR hostname
+
+                ACR_SERVER=$(az acr show \
+                  --name "$(acrName)" \
+                  --resource-group "$(resourceGroupName)" \
+                  --query loginServer \
+                  --output tsv)
+
+
+                IMAGE="$ACR_SERVER/$(imageName):$(Build.BuildId)"
+
+
+                # Authenticate kubectl
+
+                az aks get-credentials \
+                  --resource-group "$(resourceGroupName)" \
+                  --name "$(aksClusterName)" \
+                  --overwrite-existing
+
+
+                # Apply Deployment and Service
+
+                sed \
+                  "s|IMAGE_PLACEHOLDER|$IMAGE|g" \
+                  k8s/deployment.yaml \
+                  | kubectl apply -f - \
+                    -n "$(namespace)"
+
+
+                kubectl apply \
+                  -f k8s/service.yaml \
+                  -n "$(namespace)"
+
+
+                # Wait until Kubernetes considers the Deployment available
+
+                kubectl wait \
+                  --for=condition=Available \
+                  deployment/platform-app \
+                  --timeout=120s \
+                  -n "$(namespace)"
+
+
+                echo "Deployment successful."
+
+                kubectl get pods \
+                  -n "$(namespace)" \
+                  -l app=platform-app

@@ -1,0 +1,37 @@
+# Exclude source-control and CI metadata that have no runtime purpose.
+.git
+.gitignore
+.gitattributes
+.github
+pipelines/
+
+# Exclude development and test dependencies/files from the runtime image.
+tests/
+requirements-dev.txt
+
+# IDE
+.vscode
+.idea
+
+# Project files not needed in image
+# Exclude local Python environments and generated files.
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.pytest_cache/
+.venv/
+venv/
+env/
+*.egg-info/
+
+# Prevent environment-specific configuration and secrets from entering the image.
+.env
+.env.*
+
+# Exclude infrastructure and documentation that are deployed separately.
+infra/
+docs/
+k8s/
+README.md
+*.md

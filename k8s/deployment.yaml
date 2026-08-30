@@ -1,0 +1,78 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: platform-app
+  labels:
+    app: platform-app
+spec:
+  # Keep multiple Pods available so one application failure does not
+  # immediately make the service unavailable.
+  replicas: 2
+
+  selector:
+    matchLabels:
+      app: platform-app
+
+  template:
+    metadata:
+      labels:
+        app: platform-app
+
+    spec:
+      containers:
+        - name: platform-app
+
+          # The pipeline replaces IMAGE_PLACEHOLDER with the exact image
+          # version built for the current deployment.
+          image: IMAGE_PLACEHOLDER
+
+          imagePullPolicy: IfNotPresent
+
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+
+          # Resource boundaries prevent one Pod from consuming unlimited
+          # node resources and give Kubernetes information for scheduling.
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "128Mi"
+            limits:
+              cpu: "500m"
+              memory: "512Mi"
+
+          # Restart the container when the application itself stops
+          # responding, instead of treating a healthy-but-not-ready Pod
+          # as permanently failed.
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+
+          # Prevent traffic from reaching a Pod until it can successfully
+          # respond to the application's health endpoint.
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+
+          securityContext:
+            # The Docker image already runs as a non-root user; enforce the
+            # same security expectation at Kubernetes runtime.
+            runAsNonRoot: true
+            runAsUser: 10001
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: false
+            capabilities:
+              drop:
+                - ALL

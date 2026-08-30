@@ -1,0 +1,18 @@
+# General
+prefix      = "platform"
+environment = "dev"
+location    = "eastus"
+
+# ACR
+acr_name = "henkelexercise"
+acr_sku  = "Basic"
+
+# AKS
+aks_name     = "aks-platform-interview"
+node_count   = 1
+node_vm_size = "Standard_D2s_v5"
+
+# Azure DevOps OIDC Federation
+ado_oidc_issuer = "https://vstoken.dev.azure.com/YOUR_ORGANIZATION_ID"
+
+ado_oidc_subject = "sc://YOUR_ORGANIZATION/YOUR_PROJECT/YOUR_SERVICE_CONNECTION"

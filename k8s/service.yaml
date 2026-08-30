@@ -1,0 +1,21 @@
+apiVersion: v1
+kind: Service
+
+metadata:
+  name: platform-app
+  labels:
+    app: platform-app
+
+spec:
+  # ClusterIP keeps the application internal to the Kubernetes cluster.
+  # External exposure can be added later through Ingress if required.
+  type: ClusterIP
+
+  selector:
+    app: platform-app
+
+  ports:
+    - name: http
+      protocol: TCP
+      port: 80
+      targetPort: http
